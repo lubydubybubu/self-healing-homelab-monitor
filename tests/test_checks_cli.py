@@ -113,5 +113,51 @@ def test_cli_end_to_end_with_fake_probe(tmp_path, monkeypatch, capsys):
     assert "-\tt\tweb" in run("gate")
 
 
+def test_cli_retries_undelivered_events(tmp_path, monkeypatch, capsys):
+    cfg_file = tmp_path / "c.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "state_dir": str(tmp_path / "state"),
+                "notifiers": [{"type": "discord_webhook", "webhook_url_env": "TEST_RETRY_HOOK"}],
+                "hosts": [{"name": "t", "label": "Target", "checks": [{"type": "tcp", "id": "web", "host": "192.0.2.1", "port": 80}]}],
+            }
+        )
+    )
+    probe = FakeProbe(tcp_up={("192.0.2.1", 80): True})
+    monkeypatch.setattr(cli, "Probe", lambda: probe)
+    posted = []
+
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_open(req, timeout):
+        posted.append(json.loads(req.data)["content"])
+        return Resp()
+
+    monkeypatch.setattr("homelab_monitor.notify.urllib.request.urlopen", fake_open)
+    monkeypatch.delenv("TEST_RETRY_HOOK", raising=False)  # every send fails
+    check = ["-c", str(cfg_file), "check", "t"]
+    assert cli.main(check) == 0  # baseline
+    probe.tcp_up[("192.0.2.1", 80)] = False
+    assert cli.main(check) == 0
+    assert cli.main(check) == 0  # problem event produced, but the send fails
+    assert posted == []
+    state = json.loads((tmp_path / "state" / "t.json").read_text())
+    assert "web" in state["reported"]
+    assert state["undelivered"]["discord_webhook:TEST_RETRY_HOOK"]["lines"] == ["⚠️ [t] 192.0.2.1:80 not accepting TCP connections"]
+    monkeypatch.setenv("TEST_RETRY_HOOK", "https://discord.invalid/api/webhooks/x/y")
+    assert cli.main(check) == 0  # same outage, no new event: the held line is retried
+    assert len(posted) == 1 and "not accepting TCP connections" in posted[0]
+    assert "undelivered" not in json.loads((tmp_path / "state" / "t.json").read_text())
+    assert cli.main(check) == 0
+    assert len(posted) == 1  # delivered once, not repeated
+    assert "failed: RuntimeError" in capsys.readouterr().err
+
+
 def test_cli_bad_config(tmp_path, capsys):
     assert cli.main(["-c", str(tmp_path / "missing.yaml"), "gate"]) == 2
