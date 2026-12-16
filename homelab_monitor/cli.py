@@ -15,7 +15,7 @@ from .events import REPORT_RESULTS, EventLog, issue_transitions, load_events
 from .gate import run_gate
 from .ledger import Ledger
 from .metrics import parse_since, summarize, to_text
-from .notify import build_notifiers, notify_events
+from .notify import build_notifiers, deliver
 from .state import evaluate, load_state, save_state
 
 
@@ -38,7 +38,10 @@ def cmd_check(cfg, args, probe=None) -> int:
             flap_threshold=cfg.flap_threshold,
             quiet_hours=cfg.quiet_hours,
         )
-        notify_events(notifiers, host.label, events)
+        # A failed send is kept per notifier and retried next run: the change event itself is not regenerated.
+        undelivered = deliver(notifiers, host.label, events, new_state.pop("undelivered", None))
+        if undelivered:
+            new_state["undelivered"] = undelivered
         save_state(path, new_state)
         for rec in issue_transitions(prev, new_state):
             log.append(rec.pop("event"), ts=now, host=name, **rec)

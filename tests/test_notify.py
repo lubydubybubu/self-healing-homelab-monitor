@@ -1,7 +1,7 @@
 import io
 import json
 
-from homelab_monitor.notify import DiscordWebhookNotifier, StdoutNotifier, build_notifiers, notify_events
+from homelab_monitor.notify import DiscordWebhookNotifier, StdoutNotifier, build_notifiers, deliver, notify_events
 from homelab_monitor.state import Event
 
 
@@ -37,6 +37,26 @@ def test_broken_notifier_does_not_block_others(capsys):
     notify_events([Broken(), r], "Host", [Event("recovered", "h", "k", "t")])
     assert len(r.sent) == 1
     assert "Broken failed" in capsys.readouterr().err
+
+
+def test_all_notifiers_failing_is_not_success(capsys):
+    assert notify_events([Broken(), Broken()], "Host", [Event("problem", "h", "k", "t")]) is False
+    assert notify_events([Broken(), Recorder()], "Host", [Event("problem", "h", "k", "t")]) is True
+
+
+def test_failed_lines_kept_per_notifier_and_retried(capsys):
+    ok, bad = Recorder(), Broken()
+    ok.key, bad.key = "ok", "bad"
+    pending = deliver([ok, bad], "Host", [Event("problem", "h", "vm:1", "VM stopped", urgent=True)])
+    assert pending == {"bad": {"lines": ["⚠️ [h] VM stopped"], "mention": True}}
+    assert len(ok.sent) == 1
+    fixed = Recorder()
+    fixed.key = "bad"
+    pending = deliver([ok, fixed], "Host", [Event("recovered", "h", "k", "disk")], pending)
+    assert pending == {}
+    assert fixed.sent == [("Host", ["⚠️ [h] VM stopped", "✅ [h] recovered: disk"], True)]
+    assert ok.sent[1] == ("Host", ["✅ [h] recovered: disk"], False)  # nothing re-sent to the one that worked
+    assert deliver([fixed], "Host", [], {"gone": {"lines": ["x"], "mention": False}}) == {"gone": {"lines": ["x"], "mention": False}}
 
 
 def test_stdout_notifier_format():
