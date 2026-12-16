@@ -59,6 +59,71 @@ def test_failed_lines_kept_per_notifier_and_retried(capsys):
     assert deliver([fixed], "Host", [], {"gone": {"lines": ["x"], "mention": False}}) == {"gone": {"lines": ["x"], "mention": False}}
 
 
+class FakeDiscord:
+    """Opener for DiscordWebhookNotifier that records posted contents and fails on chosen call numbers."""
+
+    def __init__(self, fail_on=()):
+        self.posted, self.calls, self.fail_on = [], 0, set(fail_on)
+
+    def __call__(self, req, timeout):
+        self.calls += 1
+        if self.calls in self.fail_on:
+            raise OSError("discord down")
+        self.posted.append(json.loads(req.data)["content"])
+
+        class R:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        return R()
+
+
+def _discord(monkeypatch, opener):
+    monkeypatch.setenv("TEST_HOOK", "https://discord.invalid/api/webhooks/x/y")
+    monkeypatch.setenv("TEST_UID", "123456789012345678")
+    return DiscordWebhookNotifier("TEST_HOOK", "TEST_UID", opener=opener)
+
+
+def _posted_lines(posted):
+    return [line for content in posted for line in content.split("\n")[1:]]
+
+
+def test_long_retry_queue_is_split_not_truncated(monkeypatch):
+    fake = FakeDiscord()
+    n = _discord(monkeypatch, fake)
+    queued = [f"{i:02d} " + "x" * 97 for i in range(20)]  # 20 lines of 100 chars
+    pending = {n.key: {"lines": queued, "mention": False}}
+    left = deliver([n], "Host", [Event("problem", "h", "vm:1", "VM stopped", urgent=True)], pending)
+    assert left == {}
+    assert len(fake.posted) >= 2 and all(len(c) <= 1990 for c in fake.posted)
+    assert _posted_lines(fake.posted) == [*queued, "⚠️ [h] VM stopped"]
+    assert all(c.startswith("<@123456789012345678> **Host**") for c in fake.posted)
+
+
+def test_failed_later_batch_keeps_only_unsent_lines(monkeypatch, capsys):
+    fake = FakeDiscord(fail_on={2})
+    n = _discord(monkeypatch, fake)
+    lines = [f"{i:02d} " + "y" * 97 for i in range(40)]
+    left = deliver([n], "Host", [], {n.key: {"lines": lines, "mention": True}})
+    sent = _posted_lines(fake.posted)
+    assert sent == lines[: len(sent)] and 0 < len(sent) < len(lines)
+    assert left == {n.key: {"lines": lines[len(sent) :], "mention": True}}
+    assert deliver([n], "Host", [], left) == {}  # next run delivers the rest
+    assert _posted_lines(fake.posted) == lines
+
+
+def test_single_line_longer_than_a_message_is_split(monkeypatch):
+    fake = FakeDiscord()
+    n = _discord(monkeypatch, fake)
+    long_line = "".join(chr(ord("a") + i % 26) for i in range(5000))
+    assert deliver([n], "Host", [Event("problem", "h", "k", long_line)]) == {}
+    assert len(fake.posted) == 3 and all(len(c) <= 1990 for c in fake.posted)
+    assert "".join(_posted_lines(fake.posted)) == f"⚠️ [h] {long_line}"
+
+
 def test_stdout_notifier_format():
     buf = io.StringIO()
     StdoutNotifier(buf).send("T", ["a", "b"], mention=True)
